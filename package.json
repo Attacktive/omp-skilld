@@ -14,17 +14,14 @@
 	"author": "Attacktive",
 	"scripts": {
 		"typecheck": "tsc --noEmit",
-		"lint": "eslint .",
+		"lint": "oxlint .",
 		"test": "bun test"
 	},
 	"devDependencies": {
-		"@eslint/js": "^10.0.1",
 		"@oh-my-pi/pi-coding-agent": "^19.7.1",
 		"@types/bun": "^1.4.5",
-		"eslint": "^10.17.0",
-		"jiti": "^2.7.0",
-		"typescript": "^6.0.3",
-		"typescript-eslint": "^8.76.0"
+		"oxlint": "^1.98.0",
+		"typescript": "^6.0.3"
 	},
 	"omp": {
 		"name": "Skilld",
