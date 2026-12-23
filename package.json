@@ -21,7 +21,7 @@
 		"@oh-my-pi/pi-coding-agent": "^19.8.4",
 		"@types/bun": "^1.5.0",
 		"oxlint": "^1.98.0",
-		"typescript": "^6.0.3"
+		"typescript": "^7.1.2"
 	},
 	"omp": {
 		"name": "Skilld",
