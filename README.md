@@ -137,9 +137,16 @@ A source given as an object can override what the bare `owner/repo` derives:
 | `include`     | all downloaded skills                  | Exact skill names to publish. An empty list publishes none.                                                          |
 | `exclude`     | `[]`                                   | Exact skill names not to publish. Applied after `include`, so exclusion wins when both name a skill.                 |
 
-The wholesale replacement a refresh performs is why `target` must not share a directory with anything else.
-Pointing it at a directory OMP scans — `~/.omp/agent/skills`, say — looks like it would save a symlink, but the next refresh would stand one repository's download in for the *entire* directory: another source's skills, the ones you wrote by hand, all gone with it.
-Give every source a directory of its own, and let publication be what puts skills where OMP looks.
+A refresh replaces the entire `target` directory. Give each source its own directory and `stamp`, and keep unrelated files out of it.
+Skilld refuses a target that would replace OMP's skills directory or any of its ancestors.
+Keep `stamp` outside the source's own target and staging directories. Skilld also rejects the reverse: a stamp path cannot contain those directories.
+It also skips **both** sources when their targets are identical or nested, they share a stamp, or one source overlaps another's staging directories or bookkeeping files.
+The error names the sources and paths. Unaffected sources keep working, and `/skilld refresh` checks the whole configuration even when you request just one source.
+
+For example, `foo-bar/baz` and `foo/bar-baz` both default to the slug `foo-bar-baz`. Set a different `target` **and** `stamp` on one of them.
+The same applies when installing different pins of one repository.
+These checks compare normalized paths in the current configuration, not the contents of arbitrary custom directories or the settings of another application.
+On macOS and Windows, names that differ only by case count as the same path, even on a case-sensitive volume. On Linux, case matters.
 
 `skills` controls what skilld asks `gh` to download.
 Each entry is handed to `gh skill install` as an exact skill name or repository-relative path, so a nested target such as `skills/engineering/reviewer` is installed flat as `reviewer` under the source target just as `gh` installs it itself.

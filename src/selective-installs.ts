@@ -165,13 +165,14 @@ const powerShellInvocation = (args: string[], failed: string) => {
 	].join('\n');
 };
 
+const powerShellPaths = (noise: string) => ({ scriptPath: `${noise}.ps1`, nativeNoise: `${noise}.native` });
+
 /**
  * Windows cannot rely on a POSIX shell, and a parent-side loop would die before starting later targets if OMP quit mid-refresh.
  * A detached PowerShell script therefore owns the whole sequence and completion markers just like `sh` does elsewhere; putting it on disk keeps a large target list off CreateProcessW's command-line limit.
  */
 const selectedInstallPowerShellArguments = (repo: string, pin: string | undefined, skills: string[], incoming: string, done: string, failed: string, noise: string) => {
-	const scriptPath = `${noise}.ps1`;
-	const nativeNoise = `${noise}.native`;
+	const { scriptPath, nativeNoise } = powerShellPaths(noise);
 	const commands = skills
 		.map((skill) => powerShellInvocation(selectedInstallArguments(repo, pin, skill, incoming), failed))
 		.join('\n');
@@ -196,4 +197,4 @@ const selectedInstallPowerShellArguments = (repo: string, pin: string | undefine
 	return ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptPath];
 };
 
-export { configuredSkillTargets, selectedInstallArguments, selectedInstallCommand, selectedInstallPowerShellArguments, skillTargetsError };
+export { configuredSkillTargets, powerShellPaths, selectedInstallArguments, selectedInstallCommand, selectedInstallPowerShellArguments, skillTargetsError };

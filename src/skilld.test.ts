@@ -2,7 +2,7 @@ import type { ExtensionAPI, ExtensionContext } from '@oh-my-pi/pi-coding-agent';
 import { getPluginsLockfile, refreshDirsFromEnv } from '@oh-my-pi/pi-utils';
 import { afterAll, expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readlinkSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import * as pluginModule from './skilld.ts';
@@ -460,6 +460,275 @@ const downloaded = (name: string, skills: string[]) => {
 
 	return { target, linkRoot };
 };
+
+test(
+	'protects the OMP skills directory and its ancestors before even settling a parked download',
+	async () => {
+		const agent = join(scratch, 'agent');
+		const skills = join(agent, 'skills');
+		for (const target of [skills, agent]) {
+			const parked = staging(target).outgoing;
+			mkdirSync(skills, { recursive: true });
+			mkdirSync(parked);
+			const { run, heard } = listener();
+			await run({ sources: [{ repo: 'owner/unsafe', target, interval: false }] });
+
+			expect(existsSync(parked))
+				.toBe(true);
+			expect(heard.some(({ type, message }) => type === 'error' && message.includes('owner/unsafe') && message.includes(skills)))
+				.toBe(true);
+		}
+	}
+);
+
+test(
+	'a stamp pointing at an installed skill cannot truncate it or claim a pending replacement',
+	async () => {
+		const { target } = downloaded('stamp-inside-target', ['reviewer']);
+		const stamp = join(target, 'reviewer', 'SKILL.md');
+		const { incoming, done } = staging(target);
+		const pending = join(incoming, 'reviewer', 'SKILL.md');
+		writeFileSync(stamp, 'installed skill');
+		mkdirSync(dirname(pending), { recursive: true });
+		writeFileSync(pending, 'pending skill');
+		writeFileSync(done, '');
+
+		const { run, command, heard } = listener();
+		await run({ sources: [{ repo: 'owner/repo', target, stamp, interval: false }] });
+
+		expect(readFileSync(stamp, 'utf8'))
+			.toBe('installed skill');
+		expect(existsSync(done))
+			.toBe(true);
+
+		heard.length = 0;
+		await command('refresh owner/repo');
+
+		expect(readFileSync(stamp, 'utf8'))
+			.toBe('installed skill');
+		expect(readFileSync(pending, 'utf8'))
+			.toBe('pending skill');
+		expect(existsSync(done))
+			.toBe(true);
+		expect(heard.some(({ type, message }) => type === 'error' && message.includes(stamp)))
+			.toBe(true);
+	}
+);
+
+test(
+	'refuses a stamp above its own target or inside its own staging directories before creating anything',
+	async () => {
+		const root = join(scratch, 'stamp-overlap');
+		const target = join(root, 'repo');
+		const { run, heard } = listener();
+		for (const stamp of [root, join(root, '.repo.incoming', 'stamp'), join(root, '.repo.outgoing', 'stamp')]) {
+			heard.length = 0;
+			await run({ sources: [{ repo: 'owner/repo', target, stamp, interval: false }] });
+
+			expect(existsSync(root))
+				.toBe(false);
+			expect(heard.some(({ type, message }) => type === 'error' && message.includes(stamp)))
+				.toBe(true);
+		}
+	}
+);
+
+test(
+	'case variants of the skills directory and shared targets conflict on macOS and Windows but remain distinct on Linux',
+	async () => {
+		const { run, heard, command } = listener();
+		await run({ sources: [] });
+
+		const protectedTarget = join(scratch, 'agent', 'Skills');
+		const sources = [
+			{ repo: 'owner/protected', target: protectedTarget },
+			{ repo: 'owner/first', target: join(scratch, 'CaseOnly') },
+			{ repo: 'owner/second', target: join(scratch, 'caseonly') }
+		];
+
+		writeLock({ sources });
+		await command('status');
+
+		const errors = heard.filter(({ type }) => type === 'error');
+		if (process.platform === 'darwin' || process.platform === 'win32') {
+			expect(errors.some(({ message }) => message.includes(protectedTarget) && message.includes('owner/protected')))
+				.toBe(true);
+			expect(errors.some(({ message }) => message.includes('owner/first') && message.includes('owner/second')))
+				.toBe(true);
+		} else {
+			expect(errors)
+				.toEqual([]);
+
+			for (const { repo } of sources) {
+				expect(heard.some(({ message }) => message.includes(repo)))
+					.toBe(true);
+			}
+		}
+	}
+);
+
+test(
+	'blocks both sides of a nested target conflict but still publishes from a similarly named sibling',
+	async () => {
+		const outer = downloaded('overlap', ['outer-skill']);
+		const inner = downloaded(join('overlap', 'target', 'nested'), ['inner-skill']);
+		const sibling = downloaded('overlap-sibling', ['sibling-skill']);
+		const links = join(scratch, 'agent', 'skills');
+		const { heard, run, command } = listener();
+		const sources = [
+			{ repo: 'owner/inner', target: inner.target, interval: false },
+			{ repo: 'owner/outer', target: outer.target, interval: false },
+			{ repo: 'owner/sibling', target: sibling.target, interval: false }
+		];
+
+		await run({ sources });
+
+		expect(existsSync(join(links, 'outer-skill')))
+			.toBe(false);
+		expect(existsSync(join(links, 'inner-skill')))
+			.toBe(false);
+		expect(existsSync(join(links, 'sibling-skill')))
+			.toBe(true);
+
+		heard.length = 0;
+		await command('status');
+
+		expect(heard.some(({ type, message }) => type === 'error' && ['owner/inner', 'owner/outer', inner.target, outer.target].every((detail) => message.includes(detail))))
+			.toBe(true);
+		expect(heard.filter(({ type }) => type === 'info').map(({ message }) => message))
+			.toEqual([expect.stringContaining('owner/sibling:')]);
+	}
+);
+
+test(
+	'a targeted refresh cannot claim a finished download shared by two colliding default slugs',
+	async () => {
+		const target = join(scratch, 'skilld', 'foo-bar-baz');
+		const { done, incoming } = staging(target);
+		const { run, command, heard } = listener();
+		await run({ sources: [] });
+		const unrelated = join(scratch, 'different-source');
+		writeLock({ sources: ['foo-bar/baz', 'foo/bar-baz', { repo: 'owner/different', label: 'foo/bar-baz', target: unrelated }] });
+		mkdirSync(join(incoming, 'pending'), { recursive: true });
+		writeFileSync(done, '');
+		writeFileSync(staging(unrelated).failed, '');
+
+		await command('refresh foo/bar-baz');
+
+		expect(existsSync(done))
+			.toBe(true);
+		expect(existsSync(target))
+			.toBe(false);
+		expect(heard.some(({ type }) => type === 'info'))
+			.toBe(false);
+		expect(heard.some(({ type, message }) => type === 'error' && message.includes('foo-bar/baz') && message.includes('foo/bar-baz') && message.includes(target)))
+			.toBe(true);
+	}
+);
+
+test(
+	'rejects shared stamps, targets inside staging, and markers used by other sources before creating their directories',
+	async () => {
+		const root = join(scratch, 'reserved-paths');
+		const target = join(root, 'first');
+		const stamp = join(root, 'stamp');
+		const other = join(root, 'second');
+		const { run, heard } = listener();
+
+		for (const conflict of [
+			{ target: other, stamp },
+			{ target: other, stamp: join(target, 'stamp') },
+			{ target: `${target}/../first` },
+			{ target: join(root, '.first.incoming', 'nested') },
+			{ target: join(root, '.first.outgoing') },
+			...['done', 'failed', 'pid', 'stderr'].map((suffix) => ({ target: other, stamp: join(root, `.first.${suffix}`) }))
+		]) {
+			heard.length = 0;
+			const sources = [
+				{ repo: 'owner/first', target, stamp, interval: false },
+				{ repo: 'owner/second', ...conflict, interval: false }
+			];
+
+			await run({ sources });
+
+			expect(existsSync(root))
+				.toBe(false);
+			expect(heard.some(({ type, message }) => type === 'error' && message.includes('owner/first') && message.includes('owner/second')))
+				.toBe(true);
+		}
+	}
+);
+
+test(
+	'reports an unsafe target even when the same source also shares a stamp',
+	async () => {
+		const skills = join(scratch, 'agent', 'skills');
+		const stamp = join(scratch, 'common-stamp');
+		const sources = [
+			{ repo: 'owner/protected', target: skills, stamp, interval: false },
+			{ repo: 'owner/another', stamp, interval: false }
+		];
+
+		const { run, heard } = listener();
+		await run({ sources });
+
+		const errors = heard.filter(({ type }) => type === 'error').map(({ message }) => message);
+		expect(errors)
+			.toContainEqual(expect.stringContaining(skills));
+		expect(errors)
+			.toContainEqual(expect.stringContaining(stamp));
+	}
+);
+
+test(
+	'reserves PowerShell side files only for selected Windows installs, even on a targeted refresh',
+	async () => {
+		const target = join(scratch, 'windows-selected');
+		const { run, command, heard } = listener();
+		await run({ sources: [] });
+		writeFileSync(staging(target).failed, '');
+
+		for (const suffix of ['ps1', 'native']) {
+			const stamp = join(scratch, `.windows-selected.stderr.${suffix}`);
+			for (const skills of [undefined, ['review']]) {
+				const sources = [{ repo: 'owner/windows', target, skills }, { repo: 'owner/other', stamp }];
+				writeLock({ sources });
+				heard.length = 0;
+				await command('refresh owner/windows');
+
+				const reserved = process.platform === 'win32' && skills !== undefined;
+				expect(heard.some(({ type, message }) => type === 'error' && message.includes(`.windows-selected.stderr.${suffix}`)))
+					.toBe(reserved);
+				expect(heard.some(({ type, message }) => type === 'info' && message.includes('owner/windows')))
+					.toBe(!reserved);
+			}
+		}
+	}
+);
+
+test(
+	'allows distinct targets and stamps for different pins of the same repository',
+	async () => {
+		const base = join(scratch, 'shared-downloads');
+		const { run, heard } = listener();
+		const sources = ['v1', 'v10'].map(
+			(pin) => ({
+				repo: 'owner/shared',
+				pin,
+				target: join(base, pin),
+				stamp: join(base, `${pin}-stamp`),
+				interval: false
+			})
+		);
+
+		await run({ sources });
+
+		expect(existsSync(base))
+			.toBe(true);
+		expect(heard)
+			.toEqual([]);
+	}
+);
 
 test(
 	'/skilld defaults to status and reports freshness plus the number of skills this source actually publishes',

@@ -13,7 +13,8 @@ import { closeSync, existsSync, mkdirSync, openSync, rmSync, statSync, utimesSyn
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { ANNOUNCEMENT_DELAY_MS, DEFAULT_INTERVAL_MS, NOT_EXECUTABLE, NOT_FOUND, PLUGIN_NAME, asInterval, claim, complaint, reason, asSources, dropPlaceholder, installArguments, installCommand, installedSkills, isEmpty, isInFlight, isSource, isStale, layout, linkSkills, normalize, readPluginSettings, resolveStaging, selectSkills, settleParked, staging, swap, sweepGuard } from './internals.ts';
-import type { Layout, NormalizedSource, Options, SkillSource, StagingState } from './internals.ts';
+import type { Layout, NormalizedSource, Options, StagingState } from './internals.ts';
+import { conflictingSources } from './destinations.ts';
 import { configuredSkillTargets, selectedInstallCommand, selectedInstallPowerShellArguments, skillTargetsError } from './selective-installs.ts';
 
 /** Exhaustive against {@link Options} by construction: a key added there refuses to compile until it is mirrored here. */
@@ -551,10 +552,8 @@ const prepareConfiguredRefresh = (source: NormalizedSource, dirs: Layout, staleA
 };
 
 /** Fires one source's refresh off in the background and never waits on it. */
-const refresh = (configured: SkillSource, dirs: Layout, defaultStaleAfter: number, voice: Voice, log: Log, ctx: ExtensionContext, force = false) => {
-	// The catch at the bottom needs a name for the source no matter how little of the body ran.
-	let label = JSON.stringify(configured);
-	let voiceId = label;
+const refresh = (normalized: ConfiguredSource, dirs: Layout, voice: Voice, log: Log, ctx: ExtensionContext, force = false) => {
+	const { label, skills } = normalized;
 	let notice: Timer | undefined;
 	let claimedTarget: string | undefined;
 	let previousStamp: StampSnapshot | undefined;
@@ -562,13 +561,9 @@ const refresh = (configured: SkillSource, dirs: Layout, defaultStaleAfter: numbe
 	let downloadStarted = false;
 
 	try {
-		const normalized = normalize(configured, dirs.root);
-		const skills = configuredSkillTargets(configured);
-		label = normalized.label;
-		voiceId = normalized.target;
 		previousStamp = snapshotStamp(normalized.stamp, force);
 
-		const source = prepareConfiguredRefresh(normalized, dirs, normalized.interval ?? defaultStaleAfter, voice, log, force);
+		const source = prepareConfiguredRefresh(normalized, dirs, normalized.interval, voice, log, force);
 		if (source === undefined) {
 			return;
 		}
@@ -746,7 +741,7 @@ const refresh = (configured: SkillSource, dirs: Layout, defaultStaleAfter: numbe
 
 		log(`${label}: ${reason(cause)}`);
 		voice.toast(`Could not refresh ${label}.`, 'error');
-		voice.settled(voiceId, label, false, `could not refresh ${label}`, 'refresh failed');
+		voice.settled(normalized.target, label, false, `could not refresh ${label}`, 'refresh failed');
 	} finally {
 		if (claimedTarget !== undefined && !childOwnsClaim) {
 			refreshingTargets.delete(claimedTarget);
@@ -754,17 +749,18 @@ const refresh = (configured: SkillSource, dirs: Layout, defaultStaleAfter: numbe
 	}
 };
 
-interface Configuration {
-	sources: SkillSource[];
-	staleAfter: number;
+interface ConfiguredSource extends NormalizedSource {
+	interval: number | false;
+	skills?: string[];
 }
 
-const configuration = async (cwd: string, voice: Voice, log: Log): Promise<Configuration | undefined> => {
+const configuration = async (cwd: string, dirs: Layout, voice: Voice, log: Log, requested = '') => {
 	const { options: given, error } = await readPluginSettings(cwd);
 	if (error !== undefined) {
 		log(`could not read the settings: ${error}`);
 		voice.toast(`Could not read the ${PLUGIN_NAME} settings: ${error}`, 'error');
-		return undefined;
+
+		return;
 	}
 
 	// A typo'd key would otherwise make the plugin indistinguishable from one that was never configured.
@@ -781,7 +777,7 @@ const configuration = async (cwd: string, voice: Voice, log: Log): Promise<Confi
 		log(`\`sources\` is neither a list of repositories nor JSON describing one: ${JSON.stringify(given.sources)}`);
 		voice.toast('Ignoring `sources`: it has to be a list of repositories, such as `anthropics/skills`.', 'error');
 
-		return undefined;
+		return;
 	}
 
 	let staleAfter = asInterval(given.interval);
@@ -790,7 +786,13 @@ const configuration = async (cwd: string, voice: Voice, log: Log): Promise<Confi
 		staleAfter = DEFAULT_INTERVAL_MS;
 	}
 
-	const sources: SkillSource[] = [];
+	const sources = normalizeSources(configuredSources, dirs.root, staleAfter, voice, log);
+
+	return eligibleSources(sources, dirs.linkRoot, requested, voice, log);
+};
+
+const normalizeSources = (configuredSources: unknown[], root: string, defaultInterval: number, voice: Voice, log: Log) => {
+	const sources: ConfiguredSource[] = [];
 
 	for (const configured of configuredSources) {
 		const skillsError = skillTargetsError(configured);
@@ -806,10 +808,39 @@ const configuration = async (cwd: string, voice: Voice, log: Log): Promise<Confi
 			continue;
 		}
 
-		sources.push(configured);
+		const source = normalize(configured, root);
+		const interval = source.interval ?? defaultInterval;
+		const skills = configuredSkillTargets(configured);
+		sources.push(Object.assign(source, { interval, skills }));
 	}
 
-	return { sources, staleAfter };
+	return sources;
+};
+
+const eligibleSources = (sources: ConfiguredSource[], linkRoot: string, requested: string, voice: Voice, log: Log) => {
+	if (sources.length === 0) {
+		return sources;
+	}
+
+	const blocked = conflictingSources(
+		sources,
+		linkRoot,
+		(message) => {
+			log(message);
+			voice.toast(message, 'error');
+		}
+	);
+
+	// Match against the entire configuration: a blocked repository must not fall through to another source's label.
+	const selected = matchingSources(sources, requested, voice);
+	if (selected === undefined || blocked.size === 0) {
+		return selected;
+	}
+
+	const eligible = selected.filter((source) => !blocked.has(source));
+	if (eligible.length > 0) {
+		return eligible;
+	}
 };
 
 const publishedSkillCount = (source: NormalizedSource, dirs: Layout) => {
@@ -880,42 +911,31 @@ const refreshPolicyStatus = (staleAfter: number | false) => {
 };
 
 const showStatus = async (agentDir: string, cwd: string, voice: Voice, log: Log) => {
-	const configured = await configuration(cwd, voice, log);
-	if (configured === undefined) {
-		return;
-	}
-
-	if (configured.sources.length === 0) {
-		voice.toast('No skill sources are configured.', 'info');
-		return;
-	}
-
 	const dirs = layout(agentDir);
-	const lines = configured.sources
-		.map((source) => normalize(source, dirs.root))
-		.map((source) => {
-			const staleAfter = source.interval ?? configured.staleAfter;
+	const sources = await configuration(cwd, dirs, voice, log);
+	if (sources === undefined) {
+		return;
+	}
 
-			return `${source.label}: ${sourceStatus(source, staleAfter)} · ${refreshPolicyStatus(staleAfter)} · ${publishedSkillCount(source, dirs)} published skill(s)`;
-		});
+	if (sources.length === 0) {
+		voice.toast('No skill sources are configured.', 'info');
+
+		return;
+	}
+
+	const lines = sources.map((source) => `${source.label}: ${sourceStatus(source, source.interval)} · ${refreshPolicyStatus(source.interval)} · ${publishedSkillCount(source, dirs)} published skill(s)`);
 
 	voice.toast(lines.join('\n'), 'info');
 };
 
-const matchingSources = (sources: SkillSource[], requested: string, dirs: Layout, voice: Voice) => {
+const matchingSources = (sources: ConfiguredSource[], requested: string, voice: Voice) => {
 	if (requested.length === 0) {
 		return sources;
 	}
 
-	const candidates = sources
-		.map((source) => ({ source, normalized: normalize(source, dirs.root) }));
-
-	let matching = candidates
-		.filter(({ normalized }) => normalized.repo === requested);
-
+	let matching = sources.filter((source) => source.repo === requested);
 	if (matching.length === 0) {
-		matching = candidates
-			.filter(({ normalized }) => normalized.label === requested);
+		matching = sources.filter((source) => source.label === requested);
 	}
 
 	if (matching.length === 0) {
@@ -928,49 +948,44 @@ const matchingSources = (sources: SkillSource[], requested: string, dirs: Layout
 		return undefined;
 	}
 
-	return matching.map(({ source }) => source);
+	return matching;
 };
 
 const manualRefresh = async (requested: string, agentDir: string, cwd: string, voice: Voice, log: Log, ctx: ExtensionContext) => {
-	const configured = await configuration(cwd, voice, log);
-	if (configured === undefined) {
-		return;
-	}
-
-	if (configured.sources.length === 0) {
-		voice.toast('No skill sources are configured.', 'info');
-		return;
-	}
-
 	const dirs = layout(agentDir);
-	const sources = matchingSources(configured.sources, requested, dirs, voice);
+	const sources = await configuration(cwd, dirs, voice, log, requested);
 	if (sources === undefined) {
+		return;
+	}
+
+	if (sources.length === 0) {
+		voice.toast('No skill sources are configured.', 'info');
+
 		return;
 	}
 
 	let subject = `${sources.length} sources`;
 	const [onlySource] = sources;
 	if (sources.length === 1 && onlySource !== undefined) {
-		subject = normalize(onlySource, dirs.root).label;
+		subject = onlySource.label;
 	}
 
 	voice.toast(`Requesting a refresh for ${subject}. Existing in-flight downloads and failure cooldowns still apply.`, 'info');
 
 	for (const source of sources) {
-		refresh(source, dirs, configured.staleAfter, voice, log, ctx, true);
+		refresh(source, dirs, voice, log, ctx, true);
 	}
 };
 
 const sweep = async (agentDir: string, cwd: string, voice: Voice, log: Log, ctx: ExtensionContext) => {
-	const configured = await configuration(cwd, voice, log);
-	if (configured === undefined) {
+	const dirs = layout(agentDir);
+	const sources = await configuration(cwd, dirs, voice, log);
+	if (sources === undefined) {
 		return;
 	}
 
-	const dirs = layout(agentDir);
-
-	for (const source of configured.sources) {
-		refresh(source, dirs, configured.staleAfter, voice, log, ctx);
+	for (const source of sources) {
+		refresh(source, dirs, voice, log, ctx);
 	}
 };
 
